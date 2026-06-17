@@ -5,6 +5,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional
 
@@ -26,17 +27,21 @@ def request(
     url: str,
     headers: Optional[Dict[str, str]] = None,
     json_data: Optional[Dict[str, Any]] = None,
+    form_data: Optional[Dict[str, Any]] = None,
     timeout: int = DEFAULT_TIMEOUT,
     retries: int = MAX_RETRIES,
 ) -> Dict[str, Any]:
     """Make an HTTP request and return JSON response."""
-    headers = headers or {}
+    headers = dict(headers or {})
     headers.setdefault("User-Agent", USER_AGENT)
 
     data = None
     if json_data is not None:
         data = json.dumps(json_data).encode("utf-8")
         headers.setdefault("Content-Type", "application/json")
+    elif form_data is not None:
+        data = urllib.parse.urlencode(form_data).encode("utf-8")
+        headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
 
@@ -79,3 +84,16 @@ def request(
 def get(url: str, headers: Optional[Dict[str, str]] = None, **kwargs) -> Dict[str, Any]:
     """Make a GET request."""
     return request("GET", url, headers=headers, **kwargs)
+
+
+def post(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    json_data: Optional[Dict[str, Any]] = None,
+    form_data: Optional[Dict[str, Any]] = None,
+    **kwargs,
+) -> Dict[str, Any]:
+    """Make a POST request (JSON or form-encoded body)."""
+    return request(
+        "POST", url, headers=headers, json_data=json_data, form_data=form_data, **kwargs
+    )
