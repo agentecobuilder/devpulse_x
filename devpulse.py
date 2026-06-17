@@ -32,6 +32,8 @@ def get_config() -> Dict[str, Optional[str]]:
     config = {
         "SCRAPECREATORS_API_KEY": os.environ.get("SCRAPECREATORS_API_KEY"),
         "GITHUB_TOKEN": os.environ.get("GITHUB_TOKEN"),
+        "REDDIT_CLIENT_ID": os.environ.get("REDDIT_CLIENT_ID"),
+        "REDDIT_CLIENT_SECRET": os.environ.get("REDDIT_CLIENT_SECRET"),
     }
 
     # Check for .env file
@@ -96,12 +98,21 @@ def run_research(
     # Reddit
     if "reddit" in sources:
         sc_token = config.get("SCRAPECREATORS_API_KEY")
-        backend = "ScrapeCreators" if sc_token else "free JSON"
+        reddit_client_id = config.get("REDDIT_CLIENT_ID")
+        reddit_client_secret = config.get("REDDIT_CLIENT_SECRET")
+        if sc_token:
+            backend = "ScrapeCreators"
+        elif reddit_client_id and reddit_client_secret:
+            backend = "OAuth (authenticated)"
+        else:
+            backend = "free JSON"
         sys.stderr.write(f"\n{'='*60}\n")
         sys.stderr.write(f"REDDIT (backend: {backend})\n")
         sys.stderr.write(f"{'='*60}\n")
         reddit_results = search_reddit(
-            topic, from_date, to_date, depth=depth, sc_token=sc_token
+            topic, from_date, to_date, depth=depth, sc_token=sc_token,
+            reddit_client_id=reddit_client_id,
+            reddit_client_secret=reddit_client_secret,
         )
         results["reddit"] = reddit_results
         results["sources_used"].append(f"reddit ({backend})")

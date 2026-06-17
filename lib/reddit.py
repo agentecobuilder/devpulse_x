@@ -4,6 +4,7 @@ ScrapeCreators: richer data, engagement metrics, comment trees.
 Free fallback: Reddit's public .json endpoints (rate-limited but no key needed).
 """
 
+import base64
 import sys
 import time
 from collections import Counter
@@ -15,6 +16,13 @@ from . import http_util
 from .relevance import extract_core_subject, token_overlap_relevance
 
 SCRAPECREATORS_BASE = "https://api.scrapecreators.com/v1/reddit"
+
+# Reddit OAuth endpoints. As of mid-2026 Reddit blocks unauthenticated public
+# .json access (HTTP 403 "Blocked"), so authenticated OAuth is the supported
+# free path. A free "script" app (https://www.reddit.com/prefs/apps) provides
+# the client id/secret used for the app-only client_credentials flow below.
+REDDIT_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+REDDIT_OAUTH_BASE = "https://oauth.reddit.com"
 
 DEPTH_CONFIG = {
     "quick": {"global_searches": 1, "subreddit_searches": 2, "comment_enrichments": 3, "timeframe": "week"},
@@ -117,6 +125,95 @@ def _sc_fetch_comments(post_url: str, token: str) -> List[Dict]:
         return data.get("comments", data.get("data", []))
     except Exception as e:
         _log(f"SC comment fetch error: {e}")
+        return []
+
+
+# ---- Reddit OAuth backend (authenticated, free) ----
+
+# Cache the app-only token for the lifetime of the process.
+_oauth_token_cache: Dict[str, Any] = {"token": None, "expires_at": 0.0}
+
+
+def _get_oauth_token(client_id: str, client_secret: str) -> Optional[str]:
+    """Fetch (and cache) an app-only OAuth token via the client_credentials grant."""
+    now = time.time()
+    if _oauth_token_cache["token"] and now < _oauth_token_cache["expires_at"]:
+        return _oauth_token_cache["token"]
+
+    basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+    headers = {
+        "Authorization": f"Basic {basic}",
+        "User-Agent": http_util.USER_AGENT,
+    }
+    try:
+        data = http_util.post(
+            REDDIT_TOKEN_URL,
+            headers=headers,
+            form_data={"grant_type": "client_credentials"},
+            timeout=15,
+        )
+    except Exception as e:
+        _log(f"OAuth token request failed: {e}")
+        return None
+
+    token = data.get("access_token")
+    if not token:
+        _log(f"OAuth token response missing access_token: {data}")
+        return None
+
+    expires_in = data.get("expires_in", 3600)
+    _oauth_token_cache["token"] = token
+    # Refresh a minute early to avoid edge-of-expiry failures.
+    _oauth_token_cache["expires_at"] = now + float(expires_in) - 60
+    return token
+
+
+def _oauth_headers(token: str) -> Dict[str, str]:
+    return {"Authorization": f"bearer {token}", "User-Agent": http_util.USER_AGENT}
+
+
+def _oauth_search(query: str, token: str, subreddit: str = "", timeframe: str = "month", limit: int = 25) -> List[Dict]:
+    """Search Reddit via the authenticated OAuth API (oauth.reddit.com)."""
+    try:
+        t_map = {"week": "week", "month": "month", "year": "year"}
+        t = t_map.get(timeframe, "month")
+
+        if subreddit:
+            base = f"{REDDIT_OAUTH_BASE}/r/{subreddit}/search"
+            params = urlencode({"q": query, "sort": "relevance", "t": t, "limit": limit, "restrict_sr": "on", "raw_json": 1})
+        else:
+            base = f"{REDDIT_OAUTH_BASE}/search"
+            params = urlencode({"q": query, "sort": "relevance", "t": t, "limit": limit, "raw_json": 1})
+
+        url = f"{base}?{params}"
+        data = http_util.get(url, headers=_oauth_headers(token), timeout=15)
+
+        posts = []
+        for child in data.get("data", {}).get("children", []):
+            posts.append(child.get("data", {}))
+        return posts
+    except Exception as e:
+        _log(f"OAuth search error: {e}")
+        return []
+
+
+def _oauth_fetch_comments(permalink: str, token: str, limit: int = 10) -> List[Dict]:
+    """Fetch comments for a post via the authenticated OAuth API."""
+    try:
+        path = permalink.rstrip("/")
+        url = f"{REDDIT_OAUTH_BASE}{path}?raw_json=1&limit={limit}"
+        data = http_util.get(url, headers=_oauth_headers(token), timeout=15)
+
+        if isinstance(data, list) and len(data) > 1:
+            comments = []
+            for c in data[1].get("data", {}).get("children", []):
+                cdata = c.get("data", {})
+                if cdata.get("body") and cdata.get("author") not in ("[deleted]", "AutoModerator"):
+                    comments.append(cdata)
+            return comments
+        return []
+    except Exception as e:
+        _log(f"OAuth comment fetch error: {e}")
         return []
 
 
@@ -225,10 +322,15 @@ def search_reddit(
     to_date: str,
     depth: str = "default",
     sc_token: str = None,
+    reddit_client_id: str = None,
+    reddit_client_secret: str = None,
 ) -> List[Dict[str, Any]]:
     """Full Reddit search pipeline.
 
-    Uses ScrapeCreators if token provided, falls back to free JSON otherwise.
+    Backend priority:
+      1. ScrapeCreators (if sc_token) - richest data.
+      2. Reddit OAuth (if client id + secret) - free, authenticated.
+      3. Free public .json - legacy; blocked by Reddit (HTTP 403) as of mid-2026.
 
     Args:
         topic: Search topic
@@ -236,6 +338,8 @@ def search_reddit(
         to_date: End date YYYY-MM-DD
         depth: quick, default, or deep
         sc_token: ScrapeCreators API key (optional)
+        reddit_client_id: Reddit app client id (optional)
+        reddit_client_secret: Reddit app client secret (optional)
 
     Returns:
         List of normalized post dicts
@@ -243,9 +347,32 @@ def search_reddit(
     config = DEPTH_CONFIG.get(depth, DEPTH_CONFIG["default"])
     timeframe = config["timeframe"]
     core = extract_core_subject(topic)
-    use_sc = bool(sc_token)
 
-    _log(f"Searching for '{core}' (depth={depth}, backend={'ScrapeCreators' if use_sc else 'free JSON'})")
+    # Decide backend.
+    oauth_token = None
+    if sc_token:
+        backend = "scrapecreators"
+    elif reddit_client_id and reddit_client_secret:
+        oauth_token = _get_oauth_token(reddit_client_id, reddit_client_secret)
+        backend = "oauth" if oauth_token else "free"
+        if backend == "free":
+            _log("OAuth credentials present but token fetch failed; falling back to free JSON")
+    else:
+        backend = "free"
+
+    use_sc = backend == "scrapecreators"
+    use_oauth = backend == "oauth"
+
+    backend_label = {
+        "scrapecreators": "ScrapeCreators",
+        "oauth": "OAuth (authenticated)",
+        "free": "free JSON",
+    }[backend]
+    _log(f"Searching for '{core}' (depth={depth}, backend={backend_label})")
+    if backend == "free":
+        _log("WARNING: Reddit blocks unauthenticated .json (HTTP 403) as of mid-2026. "
+             "Set REDDIT_CLIENT_ID/REDDIT_CLIENT_SECRET (free script app) or "
+             "SCRAPECREATORS_API_KEY to get Reddit results.")
 
     # Phase 1: Global search
     all_raw = []
@@ -260,6 +387,9 @@ def search_reddit(
         if use_sc:
             sort = "relevance" if i == 0 else "top"
             posts = _sc_global_search(q, sc_token, sort=sort, timeframe=timeframe)
+        elif use_oauth:
+            posts = _oauth_search(q, oauth_token, timeframe=timeframe)
+            time.sleep(0.5)
         else:
             posts = _free_search(q, timeframe=timeframe)
             time.sleep(1)  # Rate limit courtesy
@@ -278,6 +408,9 @@ def search_reddit(
     for sub in discovered[:config["subreddit_searches"]]:
         if use_sc:
             sub_posts = _sc_subreddit_search(sub, core, sc_token, timeframe=timeframe)
+        elif use_oauth:
+            sub_posts = _oauth_search(core, oauth_token, subreddit=sub, timeframe=timeframe)
+            time.sleep(0.5)
         else:
             sub_posts = _free_search(core, subreddit=sub, timeframe=timeframe)
             time.sleep(1)
@@ -315,6 +448,10 @@ def search_reddit(
 
         if use_sc:
             raw_comments = _sc_fetch_comments(url, sc_token)
+        elif use_oauth:
+            permalink = url.replace("https://www.reddit.com", "")
+            raw_comments = _oauth_fetch_comments(permalink, oauth_token)
+            time.sleep(0.5)
         else:
             permalink = url.replace("https://www.reddit.com", "")
             raw_comments = _free_fetch_comments(permalink)

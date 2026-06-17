@@ -17,6 +17,10 @@ ALGOLIA_ITEMS = "https://hn.algolia.com/api/v1/items"
 DEPTH_CONFIG = {"quick": 15, "default": 30, "deep": 60}
 ENRICH_LIMITS = {"quick": 3, "default": 5, "deep": 10}
 
+# Minimum HN points for a story to be included (applied client-side; see note in
+# search_hackernews for why this isn't part of the Algolia numericFilters query).
+MIN_POINTS = 2
+
 
 def _log(msg: str):
     sys.stderr.write(f"[HN] {msg}\n")
@@ -89,11 +93,16 @@ def search_hackernews(
     _log(f"Searching for '{core}' (depth={depth}, count={count})")
 
     from urllib.parse import urlencode
+    # NOTE: Only `created_at_i` is reliably filterable on the HN Algolia index.
+    # Including `points` in numericFilters triggers an "invalid numeric attribute"
+    # error (HTTP 400) because it isn't in the index's numericAttributesForFiltering.
+    # We keep just the date bounds here and apply the points threshold client-side.
+    # Over-fetch a bit so the client-side points filter still leaves enough results.
     params = urlencode({
         "query": core,
         "tags": "story",
-        "numericFilters": f"created_at_i>{from_ts},created_at_i<{to_ts},points>2",
-        "hitsPerPage": str(count),
+        "numericFilters": f"created_at_i>{from_ts},created_at_i<{to_ts}",
+        "hitsPerPage": str(min(count * 2, 100)),
     })
 
     try:
@@ -103,6 +112,8 @@ def search_hackernews(
         return []
 
     hits = response.get("hits", [])
+    # Apply the points threshold here instead of in numericFilters.
+    hits = [h for h in hits if (h.get("points") or 0) > MIN_POINTS][:count]
     _log(f"Found {len(hits)} stories")
 
     # Normalize

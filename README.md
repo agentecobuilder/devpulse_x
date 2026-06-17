@@ -45,11 +45,11 @@ Options:
 
 | Source | API | Auth Required | What It Searches |
 |--------|-----|--------------|-----------------|
-| **Reddit** | ScrapeCreators API (paid) + free JSON fallback | Optional | Posts + top comments across auto-discovered subreddits |
+| **Reddit** | ScrapeCreators API (paid) or Reddit OAuth (free) | Yes* | Posts + top comments across auto-discovered subreddits |
 | **Hacker News** | Algolia API (free) | No | Stories filtered by date, points threshold, with comment threads |
 | **GitHub** | REST Search API | Optional (higher rate limits) | Issues, PRs, and repos by stars and creation date |
 
-Without API keys, Reddit falls back to public `.json` endpoints and GitHub allows 10 requests/minute unauthenticated. Everything works out of the box.
+\* Reddit shut down unauthenticated public `.json` access in 2026 (requests now return HTTP 403). DevPulse needs either a free Reddit OAuth app (`REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET`) or a ScrapeCreators key for the Reddit source. Hacker News and GitHub still work with no keys.
 
 ## How It Works
 
@@ -95,8 +95,15 @@ Structured Output (text report or JSON)
 Create `~/.config/devpulse/.env` (optional):
 
 ```bash
-# Enhanced Reddit access (optional, free fallback available)
+# Enhanced Reddit access (optional, richest data)
 SCRAPECREATORS_API_KEY=your-key-here
+
+# Free authenticated Reddit access (recommended).
+# Reddit blocks unauthenticated .json (HTTP 403) as of mid-2026, so without
+# either these or a ScrapeCreators key, the Reddit source returns nothing.
+# Create a free "script" app at https://www.reddit.com/prefs/apps
+REDDIT_CLIENT_ID=your-client-id
+REDDIT_CLIENT_SECRET=your-client-secret
 
 # Higher GitHub rate limits (optional, 10 req/min without)
 GITHUB_TOKEN=your-token-here
